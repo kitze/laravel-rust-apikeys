@@ -15,6 +15,8 @@ pub use crate::service::{
     ApiKeyAuthOutcome, ApiKeyError, ApiKeyService, IssueApiKey, IssuedApiKey,
 };
 
+laravel::db::migrations!(fn migrations = "database/migrations");
+
 pub struct ApiKeysServiceProvider;
 
 impl ServiceProvider for ApiKeysServiceProvider {
@@ -24,7 +26,7 @@ impl ServiceProvider for ApiKeysServiceProvider {
 
     fn register(&self, app: &mut Registrar) {
         app.migrations()
-            .add(laravel::db::migrations!("database/migrations"));
+            .add(migrations());
 
         app.singleton(async |app| {
             let config = app.config().section::<ApiKeysConfig>().clone();
