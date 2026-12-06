@@ -92,13 +92,24 @@ pub struct ApiKeyService {
 
 fn strip_bearer_scheme(raw: &str) -> Option<&str> {
     let trimmed = raw.trim();
-    if trimmed.len() >= 7 && trimmed[..7].eq_ignore_ascii_case("bearer ") {
+    if trimmed
+        .get(..7)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("bearer "))
+    {
         let token = trimmed[7..].trim();
         if !token.is_empty() {
             return Some(token);
         }
     }
     None
+}
+
+fn has_bearer_prefix(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    trimmed
+        .get(..6)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("bearer"))
+        && (trimmed.len() == 6 || trimmed.as_bytes()[6].is_ascii_whitespace())
 }
 
 impl ApiKeyService {
@@ -231,6 +242,33 @@ impl ApiKeyService {
         })
     }
 
+    fn has_credential_attempt(&self, request: &Request) -> bool {
+        if let Some(auth) = request.header("authorization")
+            && has_bearer_prefix(auth)
+        {
+            return true;
+        }
+
+        if let Some(header_val) = request.header(&self.config.header)
+            && !header_val.trim().is_empty()
+        {
+            return true;
+        }
+
+        if self.config.allow_query_param
+            && let Some((_, query)) = request.full_url().split_once('?')
+        {
+            let query_without_fragment = query.split('#').next().unwrap_or(query);
+            for (k, v) in url::form_urlencoded::parse(query_without_fragment.as_bytes()) {
+                if k == self.config.query_param && !v.trim().is_empty() {
+                    return true;
+                }
+            }
+        }
+
+        false
+    }
+
     /// Atomically verifies a plaintext API key and increments its lifetime `request_count`
     /// in a single database statement (preventing lost updates and disable/delete TOCTOU races).
     pub async fn verify(&self, plaintext: &str) -> laravel::Result<Option<ApiKey>> {
@@ -242,21 +280,18 @@ impl ApiKeyService {
         let hash = Self::hash_key(trimmed);
         let now = laravel::now().timestamp();
 
-        let affected = db::query!(
+        db::query!(
             "UPDATE api_keys
              SET request_count = request_count + 1, last_request_at = {now}
              WHERE key_hash = {hash}
                AND enabled = true
-               AND (expires_at IS NULL OR expires_at > {now})"
+               AND (expires_at IS NULL OR expires_at > {now})
+             RETURNING id, owner_id, name, prefix, start, key_hash, enabled,
+                       rate_limit_max, rate_limit_window_secs, request_count,
+                       last_request_at, expires_at, scopes, created_at, updated_at"
         )
-        .update()
-        .await?;
-
-        if affected == 0 {
-            return Ok(None);
-        }
-
-        ApiKey::first_where(ApiKey::key_hash.eq(hash)).await
+        .update_returning_as::<ApiKey>()
+        .await
     }
 
     /// Enforces per-key (or default config) fixed-window rate limits via Laravel's cache store.
@@ -303,7 +338,11 @@ impl ApiKeyService {
         request: &Request,
     ) -> laravel::Result<ApiKeyAuthOutcome> {
         let Some(token) = self.extract_token(request) else {
-            return Ok(ApiKeyAuthOutcome::Missing);
+            return Ok(if self.has_credential_attempt(request) {
+                ApiKeyAuthOutcome::Invalid
+            } else {
+                ApiKeyAuthOutcome::Missing
+            });
         };
 
         let Some(key) = self.verify(&token).await? else {

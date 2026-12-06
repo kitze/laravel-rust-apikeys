@@ -39,9 +39,16 @@ fn configure(allow_query: bool) -> ApplicationBuilder {
                                     Json(serde_json::json!({ "retry_after": retry_after_secs })),
                                 )
                                     .into_response()),
-                                ApiKeyAuthOutcome::Missing | ApiKeyAuthOutcome::Invalid => {
-                                    Ok(StatusCode::UNAUTHORIZED.into_response())
-                                }
+                                ApiKeyAuthOutcome::Missing => Ok((
+                                    StatusCode::UNAUTHORIZED,
+                                    Json(serde_json::json!({ "outcome": "missing" })),
+                                )
+                                    .into_response()),
+                                ApiKeyAuthOutcome::Invalid => Ok((
+                                    StatusCode::UNAUTHORIZED,
+                                    Json(serde_json::json!({ "outcome": "invalid" })),
+                                )
+                                    .into_response()),
                             };
                         res
                     },
@@ -159,5 +166,42 @@ async fn supports_opt_in_query_param_and_prunes_expired(app: Application) -> lar
 
     let pruned = keys.prune_expired().await?;
     assert_eq!(pruned, 1);
+    Ok(())
+}
+
+#[laravel::test(app = create)]
+async fn distinguishes_missing_from_malformed_credentials_and_returns_atomic_snapshot(
+    app: Application,
+) -> laravel::Result<()> {
+    let keys = app.resolve::<ApiKeyService>().await;
+    let issued = keys.issue(IssueApiKey::new("11", "Atomic")).await?;
+
+    // Atomic verify returns the updated snapshot with incremented request_count and enabled=true.
+    let verified = keys
+        .verify(&issued.key)
+        .await?
+        .expect("valid key should verify");
+    assert!(verified.enabled);
+    assert_eq!(verified.request_count, 1);
+    assert!(verified.last_request_at.is_some());
+
+    // Absent credentials -> Missing; malformed Bearer / custom header -> Invalid.
+    app.get("/api/probe")
+        .await
+        .assert_unauthorized()
+        .assert_json_path("outcome", "missing");
+
+    app.get("/api/probe")
+        .header("authorization", "Bearer wrong_prefix_secret")
+        .await
+        .assert_unauthorized()
+        .assert_json_path("outcome", "invalid");
+
+    app.get("/api/probe")
+        .header("x-api-key", "not_a_key")
+        .await
+        .assert_unauthorized()
+        .assert_json_path("outcome", "invalid");
+
     Ok(())
 }
