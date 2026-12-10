@@ -246,7 +246,14 @@ impl ApiKeyService {
         if let Some(auth) = request.header("authorization")
             && has_bearer_prefix(auth)
         {
-            return true;
+            if self.accepted_prefixes.is_empty() {
+                return true;
+            }
+            if let Some(token) = strip_bearer_scheme(auth)
+                && self.matches_accepted_prefix(token)
+            {
+                return true;
+            }
         }
 
         if let Some(header_val) = request.header(&self.config.header)
@@ -269,17 +276,30 @@ impl ApiKeyService {
         false
     }
 
-    /// Atomically verifies a plaintext API key and increments its lifetime `request_count`
-    /// in a single database statement (preventing lost updates and disable/delete TOCTOU races).
-    pub async fn verify(&self, plaintext: &str) -> laravel::Result<Option<ApiKey>> {
-        let trimmed = plaintext.trim();
-        if !self.is_plausible_token(trimmed) {
-            return Ok(None);
-        }
+    async fn lookup_active_by_hash(
+        &self,
+        hash: &str,
+        now: Timestamp,
+    ) -> laravel::Result<Option<ApiKey>> {
+        db::query!(
+            "SELECT id, owner_id, name, prefix, start, key_hash, enabled,
+                    rate_limit_max, rate_limit_window_secs, request_count,
+                    last_request_at, expires_at, scopes, created_at, updated_at
+             FROM api_keys
+             WHERE key_hash = {hash}
+               AND enabled = true
+               AND (expires_at IS NULL OR expires_at > {now})
+             LIMIT 1"
+        )
+        .select_one_as::<ApiKey>()
+        .await
+    }
 
-        let hash = Self::hash_key(trimmed);
-        let now = laravel::now().timestamp();
-
+    async fn touch_active_by_hash(
+        &self,
+        hash: &str,
+        now: Timestamp,
+    ) -> laravel::Result<Option<ApiKey>> {
         db::query!(
             "UPDATE api_keys
              SET request_count = request_count + 1, last_request_at = {now}
@@ -294,7 +314,21 @@ impl ApiKeyService {
         .await
     }
 
-    /// Enforces per-key (or default config) fixed-window rate limits via Laravel's cache store.
+    /// Atomically verifies a plaintext API key and increments its lifetime `request_count`
+    /// in a single database statement (preventing lost updates and disable/delete TOCTOU races).
+    pub async fn verify(&self, plaintext: &str) -> laravel::Result<Option<ApiKey>> {
+        let trimmed = plaintext.trim();
+        if !self.is_plausible_token(trimmed) {
+            return Ok(None);
+        }
+
+        let hash = Self::hash_key(trimmed);
+        let now = laravel::now().timestamp();
+        self.touch_active_by_hash(&hash, now).await
+    }
+
+    /// Enforces per-key (or default config) fixed-window rate limits via Laravel's cache store,
+    /// keyed on the SHA-256 hash of the raw API token.
     /// Returns `Ok(None)` when allowed, or `Ok(Some(retry_after_secs))` when throttled.
     pub async fn check_rate_limit(&self, key: &ApiKey) -> laravel::Result<Option<u64>> {
         let max_requests = key
@@ -311,16 +345,28 @@ impl ApiKeyService {
             .filter(|&v| v > 0)
             .unwrap_or(self.config.default_rate_limit_window_secs.max(1));
 
+        self.check_rate_limit_by_hash(&key.key_hash, key.id, &key.owner_id, max_requests, window_secs)
+            .await
+    }
+
+    async fn check_rate_limit_by_hash(
+        &self,
+        key_hash: &str,
+        key_id: i64,
+        owner_id: &str,
+        max_requests: u32,
+        window_secs: u64,
+    ) -> laravel::Result<Option<u64>> {
         let now_secs = laravel::now().timestamp().as_second().max(0) as u64;
         let bucket = now_secs / window_secs;
-        let cache_key = format!("apikeys:rl:{}:{bucket}", key.id);
+        let cache_key = format!("apikeys:rl:{key_hash}:{bucket}");
         let count = cache::increment_or_add(&cache_key, 1, Duration::from_secs(window_secs)).await?;
 
         if count > i64::from(max_requests) {
             let remaining = window_secs.saturating_sub(now_secs % window_secs).max(1);
             tracing::warn!(
-                key_id = key.id,
-                owner_id = %key.owner_id,
+                key_id,
+                owner_id = %owner_id,
                 count,
                 max_requests,
                 "API key rate limit exceeded"
@@ -333,6 +379,9 @@ impl ApiKeyService {
 
     /// Full HTTP authentication outcome distinguishing missing credentials, invalid keys,
     /// rate-limited keys, and valid authenticated keys.
+    ///
+    /// Evaluates the cache-backed rate limiter (keyed on the SHA-256 hash of the raw token)
+    /// BEFORE executing `UPDATE ... RETURNING` so throttled or abusive keys cannot amplify DB writes.
     pub async fn authenticate_request(
         &self,
         request: &Request,
@@ -345,18 +394,25 @@ impl ApiKeyService {
             });
         };
 
-        let Some(key) = self.verify(&token).await? else {
+        let hash = Self::hash_key(&token);
+        let now = laravel::now().timestamp();
+
+        let Some(candidate) = self.lookup_active_by_hash(&hash, now).await? else {
             return Ok(ApiKeyAuthOutcome::Invalid);
         };
 
-        if let Some(retry_after_secs) = self.check_rate_limit(&key).await? {
+        if let Some(retry_after_secs) = self.check_rate_limit(&candidate).await? {
             return Ok(ApiKeyAuthOutcome::RateLimited {
-                key,
+                key: candidate,
                 retry_after_secs,
             });
         }
 
-        Ok(ApiKeyAuthOutcome::Valid(key))
+        let Some(updated) = self.touch_active_by_hash(&hash, now).await? else {
+            return Ok(ApiKeyAuthOutcome::Invalid);
+        };
+
+        Ok(ApiKeyAuthOutcome::Valid(updated))
     }
 
     /// Convenience helper returning `Ok(Some(ApiKey))` for valid, non-throttled requests.

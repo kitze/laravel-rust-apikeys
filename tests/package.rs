@@ -91,11 +91,15 @@ async fn issues_verifies_redacts_scopes_rate_limits_and_isolates_usage(
     req2.scopes = vec![];
     let key2 = keys.issue(req2).await?;
 
-    // Preview is strictly prefix + 6 chars; Debug redacts secret; JSON hides key_hash.
+    // Preview is strictly prefix + 6 chars; Debug redacts secret; JSON hides key_hash on both structs.
     assert_eq!(key1.record.start.len(), "ak_".len() + 6);
     assert!(!format!("{key1:?}").contains(&key1.key));
     let json_record = serde_json::to_string(&key1.record)?;
     assert!(!json_record.contains("key_hash"));
+    assert!(!json_record.contains(&key1.record.key_hash));
+    let json_issued = serde_json::to_string(&key1)?;
+    assert!(!json_issued.contains("key_hash"));
+    assert!(!json_issued.contains(&key1.record.key_hash));
 
     // Scope helper fails closed on empty scopes.
     assert!(key1.record.can("items:read"));
@@ -116,11 +120,22 @@ async fn issues_verifies_redacts_scopes_rate_limits_and_isolates_usage(
         .header("x-api-key", &key1.key)
         .await
         .assert_ok();
-    // 3rd request within window is throttled with 429!
-    app.get("/api/probe")
-        .header("x-api-key", &key1.key)
-        .await
-        .assert_status(429);
+    // 3rd..6th requests within window are throttled with 429 and MUST NOT increment DB request_count!
+    for _ in 0..4 {
+        app.get("/api/probe")
+            .header("x-api-key", &key1.key)
+            .await
+            .assert_status(429);
+    }
+    let stored_keys = keys.list_for_owner("42").await?;
+    let stored_key1 = stored_keys
+        .iter()
+        .find(|k| k.id == key1.record.id)
+        .expect("key1 persisted");
+    assert_eq!(
+        stored_key1.request_count, 2,
+        "throttled requests must not trigger DB UPDATE amplification"
+    );
 
     // Two keys for the same owner produce two distinct usage buckets (no misattribution).
     keys.record_usage_for_key(&key1.record, "rest", "items.list")
@@ -185,8 +200,16 @@ async fn distinguishes_missing_from_malformed_credentials_and_returns_atomic_sna
     assert_eq!(verified.request_count, 1);
     assert!(verified.last_request_at.is_some());
 
-    // Absent credentials -> Missing; malformed Bearer / custom header -> Invalid.
+    // Absent credentials -> Missing.
     app.get("/api/probe")
+        .await
+        .assert_unauthorized()
+        .assert_json_path("outcome", "missing");
+
+    // Non-matching Bearer tokens (e.g. JWT / session tokens) return Missing when accepted_prefixes
+    // is configured so dual-auth stacks don't treat them as failed API keys.
+    app.get("/api/probe")
+        .header("authorization", "Bearer eyJhbGciOiJIUzI1NiJ9.payload.sig")
         .await
         .assert_unauthorized()
         .assert_json_path("outcome", "missing");
@@ -195,8 +218,22 @@ async fn distinguishes_missing_from_malformed_credentials_and_returns_atomic_sna
         .header("authorization", "Bearer wrong_prefix_secret")
         .await
         .assert_unauthorized()
+        .assert_json_path("outcome", "missing");
+
+    // Bearer tokens matching an accepted prefix that are malformed or unknown still return Invalid.
+    app.get("/api/probe")
+        .header("authorization", "Bearer ak_bad token with spaces")
+        .await
+        .assert_unauthorized()
         .assert_json_path("outcome", "invalid");
 
+    app.get("/api/probe")
+        .header("authorization", "Bearer ak_unknown_valid_format_key_123456")
+        .await
+        .assert_unauthorized()
+        .assert_json_path("outcome", "invalid");
+
+    // Dedicated API key custom header with invalid value still returns Invalid.
     app.get("/api/probe")
         .header("x-api-key", "not_a_key")
         .await

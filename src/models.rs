@@ -9,7 +9,7 @@ pub struct ApiKey {
     pub name: String,
     pub prefix: String,
     pub start: String,
-    #[serde(skip)]
+    #[serde(skip_serializing)]
     pub key_hash: String,
     #[default]
     pub enabled: bool,
