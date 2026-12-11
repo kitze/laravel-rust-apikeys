@@ -201,7 +201,7 @@ Hashed API keys, atomic SQL verification, cache\-backed rate limiting, scopes, a
 
 # laravel-rust-apikeys
 
-Hashed API keys, atomic single-query verification, cache-backed rate limiting, scope checks, and per-key UTC daily usage metering for **Laravel for Rust** (`laravel-rust >= 0.2.0`).
+Hashed API keys, atomic single-query verification, cache-backed rate limiting, scope checks, and per-key UTC daily usage metering for **Laravel for Rust** (`laravel-rust >= 0.3.0`).
 
 ## Features
 
