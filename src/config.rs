@@ -44,9 +44,11 @@ impl ApiKeysConfig {
         if !prefix.is_ascii()
             || prefix
                 .bytes()
-                .any(|b| b.is_ascii_whitespace() || b.is_ascii_control())
+                .any(|b| b.is_ascii_whitespace() || b.is_ascii_control() || b == b',')
         {
-            return Err("API key prefix must be printable non-whitespace ASCII".into());
+            return Err(
+                "API key prefix must be printable non-whitespace ASCII without commas".into(),
+            );
         }
         Ok(())
     }
@@ -60,7 +62,7 @@ impl ApiKeysConfig {
             .accepted_prefixes_raw
             .split(',')
             .map(str::trim)
-            .filter(|s| !s.is_empty())
+            .filter(|s| !s.is_empty() && Self::validate_prefix(s).is_ok())
         {
             if !prefixes.iter().any(|p| p == item) {
                 prefixes.push(item.to_owned());

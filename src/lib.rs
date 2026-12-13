@@ -12,7 +12,8 @@ use laravel::foundation::ServiceProvider;
 pub use crate::config::ApiKeysConfig;
 pub use crate::models::{ApiKey, ApiKeyUsageDaily};
 pub use crate::service::{
-    ApiKeyAuthOutcome, ApiKeyError, ApiKeyService, IssueApiKey, IssuedApiKey,
+    ApiKeyAuthOutcome, ApiKeyError, ApiKeyService, DEFAULT_USAGE_PAGE_SIZE, IssueApiKey,
+    IssuedApiKey, MAX_USAGE_PAGE_SIZE, UsageCursor, UsagePage, UsageQuery,
 };
 
 laravel::db::migrations!(fn migrations = "database/migrations");
@@ -32,6 +33,20 @@ impl ServiceProvider for ApiKeysServiceProvider {
             let config = app.config().section::<ApiKeysConfig>().clone();
             if let Err(err) = ApiKeysConfig::validate_prefix(&config.prefix) {
                 tracing::error!(error = %err, "Invalid API_KEYS_PREFIX configuration");
+            }
+            for item in config
+                .accepted_prefixes_raw
+                .split(',')
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                if let Err(err) = ApiKeysConfig::validate_prefix(item) {
+                    tracing::error!(
+                        prefix = item,
+                        error = %err,
+                        "Invalid entry in API_KEYS_ACCEPTED_PREFIXES configuration"
+                    );
+                }
             }
             Ok(ApiKeyService::new(config))
         });

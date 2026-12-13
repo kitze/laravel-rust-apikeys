@@ -8,7 +8,8 @@ use laravel::errors::Status;
 use laravel::model::create;
 use laravel::prelude::*;
 use laravel::time::Timestamp;
-use serde::Serialize;
+use laravel::time::civil::Date;
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate::config::ApiKeysConfig;
@@ -17,6 +18,9 @@ use crate::models::{ApiKey, ApiKeyUsageDaily};
 const RAW_SECRET_LEN: usize = 36;
 const PREVIEW_CHARS: usize = 6;
 const MAX_TOKEN_LEN: usize = 128;
+
+pub const DEFAULT_USAGE_PAGE_SIZE: usize = 100;
+pub const MAX_USAGE_PAGE_SIZE: usize = 500;
 
 #[derive(Debug, thiserror::Error, Status)]
 #[non_exhaustive]
@@ -88,6 +92,89 @@ pub enum ApiKeyAuthOutcome {
 pub struct ApiKeyService {
     config: ApiKeysConfig,
     accepted_prefixes: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UsageCursor {
+    pub day: String,
+    pub id: i64,
+}
+
+#[derive(Debug, Clone, Default)]
+#[non_exhaustive]
+pub struct UsageQuery {
+    pub from_day: Option<String>,
+    pub to_day: Option<String>,
+    pub limit: Option<usize>,
+    pub cursor: Option<UsageCursor>,
+}
+
+impl UsageQuery {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn from_day(mut self, day: impl Into<String>) -> Self {
+        self.from_day = Some(day.into());
+        self
+    }
+
+    pub fn to_day(mut self, day: impl Into<String>) -> Self {
+        self.to_day = Some(day.into());
+        self
+    }
+
+    pub fn limit(mut self, limit: usize) -> Self {
+        self.limit = Some(limit);
+        self
+    }
+
+    pub fn cursor(mut self, cursor: UsageCursor) -> Self {
+        self.cursor = Some(cursor);
+        self
+    }
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct UsagePage {
+    pub items: Vec<ApiKeyUsageDaily>,
+    pub next_cursor: Option<UsageCursor>,
+    pub has_more: bool,
+}
+
+fn normalize_owner_id(owner_id: &str) -> Result<&str, ApiKeyError> {
+    let trimmed = owner_id.trim();
+    if trimmed.is_empty() || trimmed.len() > 128 {
+        return Err(ApiKeyError::InvalidInput(
+            "owner_id must be 1..=128 bytes".into(),
+        ));
+    }
+    Ok(trimmed)
+}
+
+fn validate_canonical_day(day: &str) -> Result<Date, ApiKeyError> {
+    let bytes = day.as_bytes();
+    if bytes.len() != 10
+        || bytes[4] != b'-'
+        || bytes[7] != b'-'
+        || !bytes[0..4].iter().all(u8::is_ascii_digit)
+        || !bytes[5..7].iter().all(u8::is_ascii_digit)
+        || !bytes[8..10].iter().all(u8::is_ascii_digit)
+    {
+        return Err(ApiKeyError::InvalidInput(
+            "day must be a valid canonical YYYY-MM-DD date".into(),
+        ));
+    }
+
+    let parsed = day.parse::<Date>().map_err(|_| {
+        ApiKeyError::InvalidInput("day must be a valid canonical YYYY-MM-DD date".into())
+    })?;
+    if parsed.strftime("%Y-%m-%d").to_string() != day {
+        return Err(ApiKeyError::InvalidInput(
+            "day must be a valid canonical YYYY-MM-DD date".into(),
+        ));
+    }
+    Ok(parsed)
 }
 
 fn strip_bearer_scheme(raw: &str) -> Option<&str> {
@@ -189,11 +276,8 @@ impl ApiKeyService {
         ApiKeysConfig::validate_prefix(&self.config.prefix)
             .map_err(ApiKeyError::InvalidInput)?;
 
-        let owner_id = input.owner_id.trim();
+        let owner_id = normalize_owner_id(&input.owner_id)?;
         let name = input.name.trim();
-        if owner_id.is_empty() || owner_id.len() > 128 {
-            return Err(ApiKeyError::InvalidInput("owner_id must be 1..=128 bytes".into()).into());
-        }
         if name.is_empty() || name.len() > 120 {
             return Err(ApiKeyError::InvalidInput("name must be 1..=120 bytes".into()).into());
         }
@@ -302,7 +386,11 @@ impl ApiKeyService {
     ) -> laravel::Result<Option<ApiKey>> {
         db::query!(
             "UPDATE api_keys
-             SET request_count = request_count + 1, last_request_at = {now}
+             SET request_count = request_count + 1,
+                 last_request_at = CASE
+                     WHEN last_request_at IS NULL OR last_request_at < {now} THEN {now}
+                     ELSE last_request_at
+                 END
              WHERE key_hash = {hash}
                AND enabled = true
                AND (expires_at IS NULL OR expires_at > {now})
@@ -425,6 +513,9 @@ impl ApiKeyService {
     }
 
     pub async fn list_for_owner(&self, owner_id: &str) -> laravel::Result<Vec<ApiKey>> {
+        let Ok(owner_id) = normalize_owner_id(owner_id) else {
+            return Ok(Vec::new());
+        };
         ApiKey::query()
             .filter(ApiKey::owner_id.eq(owner_id))
             .order_by(ApiKey::created_at.desc())
@@ -439,25 +530,28 @@ impl ApiKeyService {
         key_id: i64,
         enabled: bool,
     ) -> laravel::Result<ApiKey> {
+        let Ok(owner_id) = normalize_owner_id(owner_id) else {
+            return Err(ApiKeyError::NotFound.into());
+        };
         let now = laravel::now().timestamp();
-        let affected = db::query!(
+        let record = db::query!(
             "UPDATE api_keys
              SET enabled = {enabled}, updated_at = {now}
-             WHERE id = {key_id} AND owner_id = {owner_id}"
+             WHERE id = {key_id} AND owner_id = {owner_id}
+             RETURNING id, owner_id, name, prefix, start, key_hash, enabled,
+                       rate_limit_max, rate_limit_window_secs, request_count,
+                       last_request_at, expires_at, scopes, created_at, updated_at"
         )
-        .update()
+        .update_returning_as::<ApiKey>()
         .await?;
 
-        if affected == 0 {
-            return Err(ApiKeyError::NotFound.into());
-        }
-
-        ApiKey::first_where(ApiKey::id.eq(key_id) & ApiKey::owner_id.eq(owner_id))
-            .await?
-            .ok_or_else(|| ApiKeyError::NotFound.into())
+        record.ok_or_else(|| ApiKeyError::NotFound.into())
     }
 
     pub async fn revoke(&self, owner_id: &str, key_id: i64) -> laravel::Result<()> {
+        let Ok(owner_id) = normalize_owner_id(owner_id) else {
+            return Err(ApiKeyError::NotFound.into());
+        };
         let deleted =
             db::query!("DELETE FROM api_keys WHERE id = {key_id} AND owner_id = {owner_id}")
                 .delete()
@@ -490,12 +584,11 @@ impl ApiKeyService {
         transport: &str,
         operation: &str,
     ) -> laravel::Result<()> {
-        let owner_id = owner_id.trim();
+        let owner_id = normalize_owner_id(owner_id)
+            .map_err(|_| ApiKeyError::InvalidInput("invalid usage metering dimensions".into()))?;
         let transport = transport.trim();
         let operation = operation.trim();
-        if owner_id.is_empty()
-            || owner_id.len() > 128
-            || transport.is_empty()
+        if transport.is_empty()
             || transport.len() > 32
             || operation.is_empty()
             || operation.len() > 128
@@ -503,9 +596,18 @@ impl ApiKeyService {
             return Err(ApiKeyError::InvalidInput("invalid usage metering dimensions".into()).into());
         }
 
+        let bucket_key_id = match api_key_id {
+            None => 0,
+            Some(id) if id > 0 => id,
+            Some(_) => {
+                return Err(
+                    ApiKeyError::InvalidInput("api_key_id must be positive".into()).into(),
+                );
+            }
+        };
+
         // Always bucket in UTC so server timezone changes never split daily totals.
         let day = laravel::now().timestamp().strftime("%Y-%m-%d").to_string();
-        let bucket_key_id = api_key_id.unwrap_or(0);
 
         db::query!(
             "INSERT INTO api_key_usage_daily (owner_id, api_key_id, day, transport, operation, requests)
@@ -520,12 +622,99 @@ impl ApiKeyService {
     }
 
     pub async fn usage_for_owner(&self, owner_id: &str) -> laravel::Result<Vec<ApiKeyUsageDaily>> {
+        let Ok(owner_id) = normalize_owner_id(owner_id) else {
+            return Ok(Vec::new());
+        };
         ApiKeyUsageDaily::query()
             .filter(ApiKeyUsageDaily::owner_id.eq(owner_id))
             .order_by(ApiKeyUsageDaily::day.desc())
             .order_by(ApiKeyUsageDaily::id.desc())
             .get()
             .await
+    }
+
+    /// Bounded, cursor-paginated daily usage retrieval ordered by `(day DESC, id DESC)`.
+    pub async fn usage_for_owner_page(
+        &self,
+        owner_id: &str,
+        query: UsageQuery,
+    ) -> laravel::Result<UsagePage> {
+        let limit = match query.limit {
+            Some(0) => {
+                return Err(ApiKeyError::InvalidInput("limit must be at least 1".into()).into());
+            }
+            Some(n) => n.min(MAX_USAGE_PAGE_SIZE),
+            None => DEFAULT_USAGE_PAGE_SIZE,
+        };
+
+        let from_date = match query.from_day.as_deref() {
+            Some(day) => Some(validate_canonical_day(day)?),
+            None => None,
+        };
+        let to_date = match query.to_day.as_deref() {
+            Some(day) => Some(validate_canonical_day(day)?),
+            None => None,
+        };
+        if let (Some(from), Some(to)) = (from_date, to_date)
+            && from > to
+        {
+            return Err(
+                ApiKeyError::InvalidInput("from_day must not be after to_day".into()).into(),
+            );
+        }
+        if let Some(ref cursor) = query.cursor {
+            validate_canonical_day(&cursor.day)?;
+        }
+
+        let Ok(owner_id) = normalize_owner_id(owner_id) else {
+            return Ok(UsagePage {
+                items: Vec::new(),
+                next_cursor: None,
+                has_more: false,
+            });
+        };
+
+        let mut builder = ApiKeyUsageDaily::query().filter(ApiKeyUsageDaily::owner_id.eq(owner_id));
+        if let Some(from_day) = query.from_day.as_deref() {
+            builder = builder.filter(ApiKeyUsageDaily::day.ge(from_day));
+        }
+        if let Some(to_day) = query.to_day.as_deref() {
+            builder = builder.filter(ApiKeyUsageDaily::day.le(to_day));
+        }
+        if let Some(ref cursor) = query.cursor {
+            let cursor_day = cursor.day.as_str();
+            let cursor_id = cursor.id;
+            builder = builder.filter(
+                ApiKeyUsageDaily::day.lt(cursor_day)
+                    | (ApiKeyUsageDaily::day.eq(cursor_day) & ApiKeyUsageDaily::id.lt(cursor_id)),
+            );
+        }
+
+        let mut rows = builder
+            .order_by(ApiKeyUsageDaily::day.desc())
+            .order_by(ApiKeyUsageDaily::id.desc())
+            .limit((limit + 1) as u64)
+            .get()
+            .await?;
+
+        let has_more = rows.len() > limit;
+        if has_more {
+            rows.truncate(limit);
+        }
+        let next_cursor = if has_more {
+            rows.last().map(|row| UsageCursor {
+                day: row.day.clone(),
+                id: row.id,
+            })
+        } else {
+            None
+        };
+
+        Ok(UsagePage {
+            items: rows,
+            next_cursor,
+            has_more,
+        })
     }
 
     /// Deletes keys whose `expires_at` is in the past. Suitable for a scheduled maintenance job.
@@ -538,6 +727,7 @@ impl ApiKeyService {
 
     /// Deletes daily usage buckets strictly older than `before_day` (`YYYY-MM-DD`).
     pub async fn prune_usage_before(&self, before_day: &str) -> laravel::Result<u64> {
+        validate_canonical_day(before_day)?;
         db::query!("DELETE FROM api_key_usage_daily WHERE day < {before_day}")
             .delete()
             .await

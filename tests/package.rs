@@ -4,6 +4,7 @@ use laravel::testing::prelude::*;
 use laravel::time::Timestamp;
 use laravel_rust_apikeys::{
     ApiKeyAuthOutcome, ApiKeyService, ApiKeysConfig, ApiKeysServiceProvider, IssueApiKey,
+    UsageQuery,
 };
 
 fn configure(allow_query: bool) -> ApplicationBuilder {
@@ -67,18 +68,37 @@ fn create_with_query() -> Application {
 }
 
 #[test]
-fn validates_prefix_against_multibyte_and_whitespace() {
+fn validates_prefix_against_multibyte_whitespace_and_commas() {
     assert!(ApiKeysConfig::validate_prefix("ak_").is_ok());
     assert!(ApiKeysConfig::validate_prefix("").is_err());
     assert!(ApiKeysConfig::validate_prefix("bad prefix").is_err());
     assert!(ApiKeysConfig::validate_prefix("🚀_").is_err());
+    assert!(ApiKeysConfig::validate_prefix("ak,legacy_").is_err());
+    assert!(ApiKeysConfig::validate_prefix(",legacy_").is_err());
     assert!(ApiKeysConfig::validate_prefix(&"a".repeat(27)).is_err());
+}
+
+#[laravel::test(app = create)]
+async fn valid_active_prefixes_round_trip_as_legacy_prefixes(
+    app: Application,
+) -> laravel::Result<()> {
+    let base = app.resolve::<ApiKeyService>().await.config().clone();
+    for prefix in ["ak_", "v2-prod.", "key:1+2/3_"] {
+        assert!(ApiKeysConfig::validate_prefix(prefix).is_ok());
+        let mut cfg = base.clone();
+        cfg.prefix = "new_".into();
+        cfg.accepted_prefixes_raw = format!(" {prefix} ");
+        assert_eq!(cfg.accepted_prefixes(), vec!["new_", prefix]);
+    }
+    Ok(())
 }
 
 #[laravel::test(app = create)]
 async fn issues_verifies_redacts_scopes_rate_limits_and_isolates_usage(
     app: Application,
 ) -> laravel::Result<()> {
+    // Freeze clock at a deterministic mid-window, mid-day UTC instant (2026-06-15T12:00:10Z).
+    app.travel_to("2026-06-15T12:00:10Z".parse::<Timestamp>().unwrap());
     let keys = app.resolve::<ApiKeyService>().await;
 
     let mut req1 = IssueApiKey::new("42", "Primary key");
@@ -239,6 +259,243 @@ async fn distinguishes_missing_from_malformed_credentials_and_returns_atomic_sna
         .await
         .assert_unauthorized()
         .assert_json_path("outcome", "invalid");
+
+    Ok(())
+}
+
+#[laravel::test(app = create)]
+async fn rate_limit_resets_deterministically_at_window_boundary(
+    app: Application,
+) -> laravel::Result<()> {
+    app.travel_to("2026-06-15T12:00:10Z".parse::<Timestamp>().unwrap());
+    let keys = app.resolve::<ApiKeyService>().await;
+
+    let mut req = IssueApiKey::new("50", "Windowed");
+    req.rate_limit_max = Some(1);
+    req.rate_limit_window_secs = Some(60);
+    let issued = keys.issue(req).await?;
+
+    app.get("/api/probe")
+        .header("x-api-key", &issued.key)
+        .await
+        .assert_ok();
+    app.get("/api/probe")
+        .header("x-api-key", &issued.key)
+        .await
+        .assert_status(429);
+
+    // Advance into the next fixed 60-second window; counter resets.
+    app.travel_to("2026-06-15T12:01:00Z".parse::<Timestamp>().unwrap());
+    app.get("/api/probe")
+        .header("x-api-key", &issued.key)
+        .await
+        .assert_ok();
+
+    Ok(())
+}
+
+#[laravel::test(app = create)]
+async fn usage_rolls_over_at_utc_midnight_and_prunes_only_canonical_dates(
+    app: Application,
+) -> laravel::Result<()> {
+    let keys = app.resolve::<ApiKeyService>().await;
+    let issued = keys.issue(IssueApiKey::new("60", "Rollover")).await?;
+
+    app.travel_to("2026-02-01T23:59:59Z".parse::<Timestamp>().unwrap());
+    keys.record_usage_for_key(&issued.record, "rest", "op.a")
+        .await?;
+
+    app.travel_to("2026-02-02T00:00:00Z".parse::<Timestamp>().unwrap());
+    keys.record_usage_for_key(&issued.record, "rest", "op.a")
+        .await?;
+
+    app.travel_to("2026-12-01T12:00:00Z".parse::<Timestamp>().unwrap());
+    keys.record_usage_for_key(&issued.record, "rest", "op.a")
+        .await?;
+
+    let all = keys.usage_for_owner("60").await?;
+    assert_eq!(all.len(), 3);
+    assert_eq!(all[0].day, "2026-12-01");
+    assert_eq!(all[1].day, "2026-02-02");
+    assert_eq!(all[2].day, "2026-02-01");
+
+    // Malformed / non-canonical / impossible dates must fail without deleting any rows.
+    for bad in [
+        "",
+        "2026-2-01",
+        "2026-02-1",
+        "2026-02-30",
+        "2026-02-29",
+        " 2026-02-02 ",
+        "not-a-date",
+        "2026/02/02",
+    ] {
+        assert!(
+            keys.prune_usage_before(bad).await.is_err(),
+            "expected error for malformed cutoff {bad:?}"
+        );
+    }
+    assert_eq!(keys.usage_for_owner("60").await?.len(), 3);
+
+    // Valid cutoff deletes strictly older days and preserves records on the cutoff day itself.
+    let deleted = keys.prune_usage_before("2026-02-02").await?;
+    assert_eq!(deleted, 1);
+    let remaining = keys.usage_for_owner("60").await?;
+    assert_eq!(remaining.len(), 2);
+    assert_eq!(remaining[0].day, "2026-12-01");
+    assert_eq!(remaining[1].day, "2026-02-02");
+
+    Ok(())
+}
+
+#[laravel::test(app = create)]
+async fn last_request_at_never_moves_backwards_on_out_of_order_updates(
+    app: Application,
+) -> laravel::Result<()> {
+    let t_older = "2026-06-15T12:00:00Z".parse::<Timestamp>().unwrap();
+    let t_newer = "2026-06-15T12:00:05Z".parse::<Timestamp>().unwrap();
+
+    app.travel_to(t_older);
+    let keys = app.resolve::<ApiKeyService>().await;
+    let issued = keys.issue(IssueApiKey::new("70", "Monotonic")).await?;
+
+    // First write at newer timestamp.
+    app.travel_to(t_newer);
+    let first = keys.verify(&issued.key).await?.expect("valid key");
+    assert_eq!(first.request_count, 1);
+    assert_eq!(first.last_request_at, Some(t_newer));
+
+    // Delayed out-of-order write at older timestamp.
+    app.travel_to(t_older);
+    let second = keys.verify(&issued.key).await?.expect("valid key");
+    assert_eq!(second.request_count, 2);
+    assert_eq!(second.last_request_at, Some(t_newer));
+
+    Ok(())
+}
+
+#[laravel::test(app = create)]
+async fn owner_id_normalization_and_explicit_key_id_validation_and_atomic_set_enabled(
+    app: Application,
+) -> laravel::Result<()> {
+    app.travel_to("2026-06-15T12:00:00Z".parse::<Timestamp>().unwrap());
+    let keys = app.resolve::<ApiKeyService>().await;
+
+    // Issue with surrounding whitespace; all subsequent operations with whitespace must match.
+    let issued = keys.issue(IssueApiKey::new("  88  ", "Trimmed")).await?;
+    assert_eq!(issued.record.owner_id, "88");
+
+    let listed = keys.list_for_owner(" 88 ").await?;
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0].id, issued.record.id);
+
+    // Explicit None records owner-level bucket (0); positive ID keeps own bucket; 0 and -1 fail.
+    keys.record_usage(" 88 ", None, "rest", "owner.op").await?;
+    keys.record_usage(" 88 ", Some(issued.record.id), "rest", "key.op")
+        .await?;
+    assert!(keys.record_usage("88", Some(0), "rest", "owner.op").await.is_err());
+    assert!(keys.record_usage("88", Some(-1), "rest", "owner.op").await.is_err());
+
+    let usage = keys.usage_for_owner(" 88 ").await?;
+    assert_eq!(usage.len(), 2);
+    let owner_bucket = usage.iter().find(|u| u.api_key_id == 0).unwrap();
+    let key_bucket = usage.iter().find(|u| u.api_key_id == issued.record.id).unwrap();
+    assert_eq!(owner_bucket.requests, 1);
+    assert_eq!(key_bucket.requests, 1);
+
+    // Concurrent set_enabled calls each return a snapshot reflecting their own requested state.
+    let (res_a, res_b) = tokio::join!(
+        keys.set_enabled(" 88 ", issued.record.id, false),
+        keys.set_enabled(" 88 ", issued.record.id, true),
+    );
+    assert!(!res_a?.enabled);
+    assert!(res_b?.enabled);
+
+    // Revoke with surrounding whitespace succeeds.
+    keys.revoke(" 88 ", issued.record.id).await?;
+    assert!(keys.list_for_owner("88").await?.is_empty());
+
+    Ok(())
+}
+
+#[laravel::test(app = create)]
+async fn paginates_usage_deterministically_across_multiple_days(
+    app: Application,
+) -> laravel::Result<()> {
+    let keys = app.resolve::<ApiKeyService>().await;
+    let k1 = keys.issue(IssueApiKey::new("99", "K1")).await?;
+    let k2 = keys.issue(IssueApiKey::new("99", "K2")).await?;
+
+    app.travel_to("2026-05-01T10:00:00Z".parse::<Timestamp>().unwrap());
+    keys.record_usage_for_key(&k1.record, "rest", "op.1").await?;
+    keys.record_usage_for_key(&k2.record, "rest", "op.2").await?;
+
+    app.travel_to("2026-05-02T10:00:00Z".parse::<Timestamp>().unwrap());
+    keys.record_usage_for_key(&k1.record, "rest", "op.3").await?;
+    keys.record_usage_for_key(&k2.record, "rest", "op.4").await?;
+
+    app.travel_to("2026-05-03T10:00:00Z".parse::<Timestamp>().unwrap());
+    keys.record_usage_for_key(&k1.record, "rest", "op.5").await?;
+
+    // Validation checks on UsageQuery.
+    assert!(
+        keys.usage_for_owner_page("99", UsageQuery::new().limit(0))
+            .await
+            .is_err()
+    );
+    assert!(
+        keys.usage_for_owner_page("99", UsageQuery::new().from_day("2026-5-01"))
+            .await
+            .is_err()
+    );
+    assert!(
+        keys.usage_for_owner_page(
+            "99",
+            UsageQuery::new()
+                .from_day("2026-05-03")
+                .to_day("2026-05-01")
+        )
+        .await
+        .is_err()
+    );
+
+    // Paginate with page size 2 across all 5 rows without duplicates or skips.
+    let mut collected = Vec::new();
+    let mut cursor = None;
+    loop {
+        let mut q = UsageQuery::new().limit(2);
+        if let Some(c) = cursor.take() {
+            q = q.cursor(c);
+        }
+        let page = keys.usage_for_owner_page(" 99 ", q).await?;
+        assert!(page.items.len() <= 2);
+        collected.extend(page.items);
+        if !page.has_more {
+            assert!(page.next_cursor.is_none());
+            break;
+        }
+        cursor = page.next_cursor;
+        assert!(cursor.is_some());
+    }
+
+    let expected = keys.usage_for_owner("99").await?;
+    assert_eq!(collected.len(), 5);
+    let collected_ids: Vec<i64> = collected.iter().map(|r| r.id).collect();
+    let expected_ids: Vec<i64> = expected.iter().map(|r| r.id).collect();
+    assert_eq!(collected_ids, expected_ids);
+
+    // Date-range filtering returns only matching days.
+    let filtered = keys
+        .usage_for_owner_page(
+            "99",
+            UsageQuery::new()
+                .from_day("2026-05-02")
+                .to_day("2026-05-02"),
+        )
+        .await?;
+    assert_eq!(filtered.items.len(), 2);
+    assert!(filtered.items.iter().all(|r| r.day == "2026-05-02"));
+    assert!(!filtered.has_more);
 
     Ok(())
 }
